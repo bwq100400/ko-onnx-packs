@@ -1,0 +1,64 @@
+name: Assemble and upload ONNX packs v1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Build and upload kure.zip
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          curl -fsSL --retry 3 -o work/model.onnx "https://huggingface.co/LaraAI-Labs/KURE-v1-onnx-int8/resolve/main/model.onnx"
+          curl -fsSL --retry 3 -o work/tokenizer.json "https://huggingface.co/LaraAI-Labs/KURE-v1-onnx-int8/resolve/main/tokenizer.json"
+          echo "1808718e3d54308c8d7bf67fbad5632e08e44b029653e3e31cdd7ed0180d171b  work/model.onnx" | sha256sum -c -
+          echo "fb3c3b93c46fd5a8634e262e1b7de7da11a18b527aa2282b312952b692781dfd  work/tokenizer.json" | sha256sum -c -
+          python3 - <<'PY'
+          import os, zipfile
+          with zipfile.ZipFile('work/kure.zip', 'w', compression=zipfile.ZIP_STORED) as z:
+              z.write('work/model.onnx', 'model.onnx')
+              z.write('work/tokenizer.json', 'tokenizer.json')
+          size = os.path.getsize('work/kure.zip')
+          print('kure.zip size:', size)
+          assert size == 585534677, size
+          with zipfile.ZipFile('work/kure.zip') as z:
+              assert z.namelist() == ['model.onnx', 'tokenizer.json'], z.namelist()
+              assert z.testzip() is None
+          print('kure.zip structure ok')
+          PY
+          gh release upload v1 work/kure.zip --clobber
+          rm -f work/model.onnx work/tokenizer.json work/kure.zip
+
+      - name: Merge and upload nli.zip and kote.zip; remove temporary chunks
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          base="https://github.com/${GH_REPO}/releases/download/v1"
+          assemble() {
+            pack="$1"
+            want="$2"
+            for s in p00 p01 p02; do
+              curl -fsSL --retry 3 -o "work/${pack}.part.${s}" "${base}/${pack}.zip.${s}"
+            done
+            cat "work/${pack}.part.p00" "work/${pack}.part.p01" "work/${pack}.part.p02" > "work/${pack}.zip"
+            echo "${want}  work/${pack}.zip" | sha256sum -c -
+            gh release upload v1 "work/${pack}.zip" --clobber
+            for s in p00 p01 p02; do
+              gh release delete-asset v1 "${pack}.zip.${s}" --yes
+            done
+            rm -f "work/${pack}.part."* "work/${pack}.zip"
+          }
+          assemble nli c759ba6e382d2ea49bf1b4b5dc1020813171170a9fcc0acf0021c86c2357bdc3
+          assemble kote 6b9b490c0daa82f3ca03971465779c2e71f93a5db08682dd8df8b14df13ad766
+
+      - name: Show final release assets
+        run: gh release view v1 --json assets --jq '.assets[] | [.name, .size, .state] | @tsv'
